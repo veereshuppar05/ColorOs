@@ -1,12 +1,8 @@
 package com.custom.glasslauncher
 
-import android.content.Context
-import android.content.Intent
-import android.graphics.Bitmap
-import android.net.Uri
 import android.os.Bundle
-import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -15,57 +11,52 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.graphics.drawable.toBitmap
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-
-data class AppEntry(
-    val label: String,
-    val packageName: String,
-    val icon: Bitmap
-)
+import kotlinx.coroutines.launch
+import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         setContent {
             MaterialTheme {
                 GlassLauncherRoot()
@@ -77,70 +68,391 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun GlassLauncherRoot() {
     val context = LocalContext.current
-    var apps by remember { mutableStateOf<List<AppEntry>>(emptyList()) }
-    var drawerOpen by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
-    LaunchedEffect(Unit) {
-        apps = loadInstalledApps(context)
+    var apps by remember { mutableStateOf<List<AppEntry>>(emptyList()) }
+    val appMap = remember(apps) { apps.associateBy { it.packageName } }
+
+    var settings by remember { mutableStateOf(LauncherStorage.loadSettings(context)) }
+    var layout by remember {
+        mutableStateOf(
+            LauncherStorage.loadLayout(context)
+                ?: LauncherLayout(emptyList(), listOf(emptyList()))
+        )
     }
 
-    BackHandler(enabled = drawerOpen) { drawerOpen = false }
+    var drawerOpen by remember { mutableStateOf(false) }
+    var settingsOpen by remember { mutableStateOf(false) }
+    var activeFolderId by remember { mutableStateOf<String?>(null) }
+    var folderTargetPkg by remember { mutableStateOf<String?>(null) }
+    var renamingFolderId by remember { mutableStateOf<String?>(null) }
 
-    val dockApps = remember(apps) { apps.take(4) }
-    val homeApps = remember(apps) { apps.drop(4).take(16) }
+    fun updateLayout(transform: (LauncherLayout) -> LauncherLayout) {
+        val next = transform(layout)
+        layout = next
+        LauncherStorage.saveLayout(context, next)
+    }
+
+    fun updateSettings(next: LauncherSettings) {
+        settings = next
+        LauncherStorage.saveSettings(context, next)
+    }
+
+    suspend fun reloadApps() {
+        val loaded = loadInstalledApps(context)
+        apps = loaded
+        if (LauncherStorage.loadLayout(context) == null && loaded.isNotEmpty()) {
+            val initial = createDefaultLayout(loaded)
+            layout = initial
+            LauncherStorage.saveLayout(context, initial)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        reloadApps()
+    }
+
+    DisposableEffect(context) {
+        val receiver = registerPackageChangeReceiver(context) {
+            scope.launch { reloadApps() }
+        }
+        onDispose {
+            runCatching { context.unregisterReceiver(receiver) }
+        }
+    }
+
+    val pagerState = rememberPagerState(
+        initialPage = 0,
+        pageCount = { layout.pages.size.coerceAtLeast(1) }
+    )
+
+    val allFolders = remember(layout) {
+        layout.pages.flatten().filterIsInstance<HomeItem.Folder>()
+    }
+    val activeFolder = remember(allFolders, activeFolderId) {
+        allFolders.firstOrNull { it.id == activeFolderId }
+    }
+    val renamingFolder = remember(allFolders, renamingFolderId) {
+        allFolders.firstOrNull { it.id == renamingFolderId }
+    }
+
+    BackHandler(enabled = settingsOpen || activeFolderId != null || drawerOpen || pagerState.currentPage != 0) {
+        when {
+            settingsOpen -> settingsOpen = false
+            activeFolderId != null -> activeFolderId = null
+            drawerOpen -> drawerOpen = false
+            pagerState.currentPage != 0 -> scope.launch { pagerState.animateScrollToPage(0) }
+        }
+    }
+
+    fun pinToHome(pkg: String, pageIdx: Int = pagerState.currentPage) {
+        updateLayout { cur ->
+            val pages = cur.pages.toMutableList()
+            val safeIdx = pageIdx.coerceIn(0, pages.lastIndex)
+            val items = pages[safeIdx].toMutableList()
+            if (items.none { it is HomeItem.App && it.packageName == pkg }) {
+                items.add(HomeItem.App(pkg))
+                pages[safeIdx] = items
+            }
+            cur.copy(pages = pages)
+        }
+    }
+
+    fun pinToDock(pkg: String) {
+        updateLayout { cur ->
+            if (pkg in cur.dockPackages) cur
+            else cur.copy(dockPackages = (cur.dockPackages + pkg).take(5))
+        }
+    }
+
+    fun moveItemInPage(pageIdx: Int, itemIdx: Int, delta: Int) {
+        updateLayout { cur ->
+            val pages = cur.pages.toMutableList()
+            val items = pages.getOrNull(pageIdx)?.toMutableList() ?: return@updateLayout cur
+            val target = itemIdx + delta
+            if (target !in items.indices) return@updateLayout cur
+            val item = items.removeAt(itemIdx)
+            items.add(target, item)
+            pages[pageIdx] = items
+            cur.copy(pages = pages)
+        }
+    }
+
+    fun moveItemToPage(fromPage: Int, itemIdx: Int, toPage: Int) {
+        updateLayout { cur ->
+            val pages = cur.pages.toMutableList()
+            while (pages.size <= toPage) pages.add(emptyList())
+            val src = pages[fromPage].toMutableList()
+            if (itemIdx !in src.indices) return@updateLayout cur
+            val item = src.removeAt(itemIdx)
+            pages[fromPage] = src
+            pages[toPage] = pages[toPage] + item
+            cur.copy(pages = pages)
+        }
+    }
+
+    fun removeItemFromPage(pageIdx: Int, itemIdx: Int) {
+        updateLayout { cur ->
+            val pages = cur.pages.toMutableList()
+            val items = pages.getOrNull(pageIdx)?.toMutableList() ?: return@updateLayout cur
+            if (itemIdx !in items.indices) return@updateLayout cur
+            items.removeAt(itemIdx)
+            pages[pageIdx] = items
+            cur.copy(pages = pages)
+        }
+    }
+
+    fun addPkgToExistingFolder(folderId: String, pkg: String) {
+        updateLayout { cur ->
+            val pages = cur.pages.map { page ->
+                page.map { item ->
+                    if (item is HomeItem.Folder && item.id == folderId && pkg !in item.packages) {
+                        item.copy(packages = item.packages + pkg)
+                    } else item
+                }
+            }
+            cur.copy(pages = pages)
+        }
+    }
+
+    fun createFolderWithPkg(name: String, pkg: String) {
+        updateLayout { cur ->
+            val pages = cur.pages.toMutableList()
+            val pageIdx = pagerState.currentPage.coerceIn(0, pages.lastIndex)
+            val newFolder = HomeItem.Folder(
+                id = UUID.randomUUID().toString(),
+                name = name,
+                packages = listOf(pkg)
+            )
+            pages[pageIdx] = pages[pageIdx] + newFolder
+            cur.copy(pages = pages)
+        }
+    }
+
+    fun removePkgFromFolder(folderId: String, pkg: String) {
+        updateLayout { cur ->
+            val pages = cur.pages.map { page ->
+                page.mapNotNull { item ->
+                    if (item is HomeItem.Folder && item.id == folderId) {
+                        val updated = item.packages.filterNot { it == pkg }
+                        if (updated.isEmpty()) null else item.copy(packages = updated)
+                    } else item
+                }
+            }
+            cur.copy(pages = pages)
+        }
+    }
+
+    fun renameFolder(folderId: String, newName: String) {
+        updateLayout { cur ->
+            val pages = cur.pages.map { page ->
+                page.map { item ->
+                    if (item is HomeItem.Folder && item.id == folderId) item.copy(name = newName)
+                    else item
+                }
+            }
+            cur.copy(pages = pages)
+        }
+    }
+
+    fun ungroupFolder(pageIdx: Int, folder: HomeItem.Folder) {
+        updateLayout { cur ->
+            val pages = cur.pages.toMutableList()
+            val items = pages.getOrNull(pageIdx)?.toMutableList() ?: return@updateLayout cur
+            val idx = items.indexOfFirst { it is HomeItem.Folder && it.id == folder.id }
+            if (idx >= 0) {
+                items.removeAt(idx)
+                items.addAll(idx, folder.packages.map { HomeItem.App(it) })
+                pages[pageIdx] = items
+            }
+            cur.copy(pages = pages)
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(drawerOpen) {
-                detectVerticalDragGestures { _, dragAmount ->
-                    if (dragAmount < -28f) drawerOpen = true
-                }
-            }
+            .background(Color.Black.copy(alpha = settings.wallpaperDimAlpha))
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .systemBarsPadding()
-                .padding(horizontal = 18.dp, vertical = 14.dp),
+                .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            GlassClockCard()
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.weight(1f)
+            ) { pageIndex ->
+                val pageItems = layout.pages.getOrElse(pageIndex) { emptyList() }
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (pageIndex == 0) {
+                        GlassClockWidget(
+                            onOpenSettings = { settingsOpen = true },
+                            modifier = Modifier.padding(top = 6.dp, bottom = 16.dp)
+                        )
+                    }
 
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(4),
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(vertical = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                items(homeApps, key = { it.packageName }) { app ->
-                    AppIconTile(app = app, showLabel = true)
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(settings.gridColumns),
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(top = 6.dp, bottom = 12.dp)
+                    ) {
+                        itemsIndexed(
+                            items = pageItems,
+                            key = { idx, item -> "${pageIndex}_${idx}_${item.stableId}" }
+                        ) { idx, item ->
+                            when (item) {
+                                is HomeItem.App -> {
+                                    val app = appMap[item.packageName]
+                                    if (app != null) {
+                                        val actions = buildList {
+                                            if (idx > 0) add("Move Left" to { moveItemInPage(pageIndex, idx, -1) })
+                                            if (idx < pageItems.lastIndex) add("Move Right" to { moveItemInPage(pageIndex, idx, 1) })
+                                            add("Move to Next Page" to { moveItemToPage(pageIndex, idx, pageIndex + 1) })
+                                            if (pageIndex > 0) add("Move to Prev Page" to { moveItemToPage(pageIndex, idx, pageIndex - 1) })
+                                            add("Add to Folder" to { folderTargetPkg = app.packageName })
+                                            add("Pin to Dock" to { pinToDock(app.packageName) })
+                                            add("Remove from Home" to { removeItemFromPage(pageIndex, idx) })
+                                            add("App Info" to { openAppInfo(context, app.packageName) })
+                                            add("Uninstall" to { uninstallApp(context, app.packageName) })
+                                        }
+                                        AppIconTile(
+                                            app = app,
+                                            settings = settings,
+                                            showLabel = true,
+                                            menuActions = actions,
+                                            onClick = { launchApp(context, app.packageName) }
+                                        )
+                                    }
+                                }
+                                is HomeItem.Folder -> {
+                                    val actions = buildList {
+                                        add("Rename Folder" to { renamingFolderId = item.id })
+                                        if (idx > 0) add("Move Left" to { moveItemInPage(pageIndex, idx, -1) })
+                                        if (idx < pageItems.lastIndex) add("Move Right" to { moveItemInPage(pageIndex, idx, 1) })
+                                        add("Ungroup Folder" to { ungroupFolder(pageIndex, item) })
+                                    }
+                                    FolderTile(
+                                        folder = item,
+                                        appMap = appMap,
+                                        settings = settings,
+                                        menuActions = actions,
+                                        onOpen = { activeFolderId = item.id }
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures { _, dragAmount ->
+                            if (dragAmount < -22f) drawerOpen = true
+                        }
+                    }
+            ) {
+                if (layout.pages.size > 1) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    ) {
+                        repeat(layout.pages.size) { index ->
+                            val selected = pagerState.currentPage == index
+                            Box(
+                                modifier = Modifier
+                                    .height(6.dp)
+                                    .width(if (selected) 18.dp else 6.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (selected) Color.White else Color.White.copy(alpha = 0.4f)
+                                    )
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .padding(bottom = 10.dp)
                         .clip(RoundedCornerShape(50))
-                        .background(Color.White.copy(alpha = 0.25f))
+                        .background(Color.White.copy(alpha = 0.22f))
                         .clickable { drawerOpen = true }
-                        .padding(horizontal = 16.dp, vertical = 5.dp)
+                        .padding(horizontal = 14.dp, vertical = 5.dp)
                 ) {
-                    Text("All Apps", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowUp,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Apps",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
                 }
 
-                GlassSurface(shape = RoundedCornerShape(30.dp), modifier = Modifier.fillMaxWidth()) {
+                val dockEntries = layout.dockPackages.mapNotNull { appMap[it] }
+                GlassSurface(
+                    shape = RoundedCornerShape(30.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceAround,
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        dockApps.forEach { app -> AppIconTile(app = app, showLabel = false) }
+                        dockEntries.forEachIndexed { idx, app ->
+                            val dockActions = buildList {
+                                if (idx > 0) {
+                                    add("Move Left" to {
+                                        updateLayout { cur ->
+                                            val list = cur.dockPackages.toMutableList()
+                                            val p = list.removeAt(idx)
+                                            list.add(idx - 1, p)
+                                            cur.copy(dockPackages = list)
+                                        }
+                                    })
+                                }
+                                if (idx < dockEntries.lastIndex) {
+                                    add("Move Right" to {
+                                        updateLayout { cur ->
+                                            val list = cur.dockPackages.toMutableList()
+                                            val p = list.removeAt(idx)
+                                            list.add(idx + 1, p)
+                                            cur.copy(dockPackages = list)
+                                        }
+                                    })
+                                }
+                                add("Remove from Dock" to {
+                                    updateLayout { cur ->
+                                        cur.copy(dockPackages = cur.dockPackages.filterNot { it == app.packageName })
+                                    }
+                                })
+                                add("App Info" to { openAppInfo(context, app.packageName) })
+                            }
+                            AppIconTile(
+                                app = app,
+                                settings = settings,
+                                showLabel = false,
+                                menuActions = dockActions,
+                                onClick = { launchApp(context, app.packageName) }
+                            )
+                        }
                     }
                 }
             }
@@ -151,177 +463,268 @@ fun GlassLauncherRoot() {
             enter = slideInVertically { it / 3 } + fadeIn(),
             exit = slideOutVertically { it / 3 } + fadeOut()
         ) {
-            AppDrawerOverlay(apps = apps, onClose = { drawerOpen = false })
+            AppDrawerOverlay(
+                apps = apps,
+                settings = settings,
+                onLaunch = { pkg ->
+                    drawerOpen = false
+                    launchApp(context, pkg)
+                },
+                onAddToHome = { pkg ->
+                    pinToHome(pkg)
+                    drawerOpen = false
+                },
+                onPinToDock = { pkg ->
+                    pinToDock(pkg)
+                    drawerOpen = false
+                },
+                onAddToFolder = { pkg ->
+                    folderTargetPkg = pkg
+                },
+                onOpenSettings = {
+                    drawerOpen = false
+                    settingsOpen = true
+                },
+                onClose = { drawerOpen = false }
+            )
+        }
+
+        AnimatedVisibility(
+            visible = activeFolder != null,
+            enter = fadeIn(),
+            exit = fadeOut()
+        ) {
+            activeFolder?.let { folder ->
+                FolderModalOverlay(
+                    folder = folder,
+                    appMap = appMap,
+                    settings = settings,
+                    onDismiss = { activeFolderId = null },
+                    onLaunch = { pkg -> launchApp(context, pkg) },
+                    onRemoveApp = { pkg ->
+                        removePkgFromFolder(folder.id, pkg)
+                        if (folder.packages.size <= 1) activeFolderId = null
+                    },
+                    onRequestRename = { renamingFolderId = folder.id }
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = settingsOpen,
+            enter = slideInVertically { it / 2 } + fadeIn(),
+            exit = slideOutVertically { it / 2 } + fadeOut()
+        ) {
+            SettingsOverlay(
+                settings = settings,
+                pageCount = layout.pages.size,
+                onUpdate = { updateSettings(it) },
+                onAddPage = {
+                    updateLayout { cur -> cur.copy(pages = cur.pages + listOf(emptyList())) }
+                },
+                onResetLayout = {
+                    LauncherStorage.clearLayout(context)
+                    val fresh = createDefaultLayout(apps)
+                    layout = fresh
+                    LauncherStorage.saveLayout(context, fresh)
+                    settingsOpen = false
+                },
+                onDismiss = { settingsOpen = false }
+            )
+        }
+
+        folderTargetPkg?.let { pkg ->
+            AddToFolderDialog(
+                existingFolders = allFolders,
+                onDismiss = { folderTargetPkg = null },
+                onSelectFolder = { folderId ->
+                    addPkgToExistingFolder(folderId, pkg)
+                    folderTargetPkg = null
+                },
+                onCreateNewFolder = { name ->
+                    createFolderWithPkg(name, pkg)
+                    folderTargetPkg = null
+                }
+            )
+        }
+
+        renamingFolder?.let { folder ->
+            RenameFolderDialog(
+                currentName = folder.name,
+                onDismiss = { renamingFolderId = null },
+                onConfirm = { newName ->
+                    renameFolder(folder.id, newName)
+                    renamingFolderId = null
+                }
+            )
         }
     }
 }
 
 @Composable
-fun GlassClockCard() {
-    var timeText by remember { mutableStateOf("") }
-    var dateText by remember { mutableStateOf("") }
-
-    LaunchedEffect(Unit) {
-        val timeFmt = SimpleDateFormat("hh:mm", Locale.getDefault())
-        val dateFmt = SimpleDateFormat("EEEE, d MMM", Locale.getDefault())
-        while (true) {
-            val now = Date()
-            timeText = timeFmt.format(now)
-            dateText = dateFmt.format(now)
-            delay(15_000L)
-        }
-    }
-
-    GlassSurface(shape = RoundedCornerShape(28.dp), modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-        Column(modifier = Modifier.padding(horizontal = 22.dp, vertical = 18.dp)) {
-            Text(timeText, color = Color.White, fontSize = 44.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-1).sp)
-            Text(dateText, color = Color.White.copy(alpha = 0.85f), fontSize = 15.sp)
-        }
-    }
-}
-
-@Composable
-fun AppDrawerOverlay(apps: List<AppEntry>, onClose: () -> Unit) {
+fun AppDrawerOverlay(
+    apps: List<AppEntry>,
+    settings: LauncherSettings,
+    onLaunch: (String) -> Unit,
+    onAddToHome: (String) -> Unit,
+    onPinToDock: (String) -> Unit,
+    onAddToFolder: (String) -> Unit,
+    onOpenSettings: () -> Unit,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
     var query by remember { mutableStateOf("") }
-    val filtered = remember(apps, query) {
-        if (query.isBlank()) apps else apps.filter { it.label.contains(query, ignoreCase = true) }
+    var selectedLetter by remember { mutableStateOf("All") }
+
+    val letters = remember(apps) {
+        val available = apps.mapNotNull { it.label.firstOrNull()?.uppercaseChar() }
+            .filter { it in 'A'..'Z' }
+            .distinct()
+            .sorted()
+            .map { it.toString() }
+        listOf("All") + available
+    }
+
+    val filteredApps = remember(apps, query, selectedLetter) {
+        apps.filter { app ->
+            val matchesQuery = query.isBlank() || app.label.contains(query, ignoreCase = true)
+            val matchesLetter = selectedLetter == "All" ||
+                app.label.startsWith(selectedLetter, ignoreCase = true)
+            matchesQuery && matchesLetter
+        }
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xD910141C))
+            .background(Color(0xE60D1119))
             .systemBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 12.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            GlassSurface(shape = RoundedCornerShape(24.dp), modifier = Modifier.weight(1f)) {
-                Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 13.dp)) {
-                    if (query.isEmpty()) Text("Search apps...", color = Color.White.copy(alpha = 0.6f), fontSize = 15.sp)
-                    BasicTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        singleLine = true,
-                        cursorBrush = SolidColor(Color.White),
-                        textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
-                        modifier = Modifier.fillMaxWidth()
+            GlassSurface(
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.7f),
+                        modifier = Modifier.size(18.dp)
                     )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (query.isEmpty()) {
+                            Text(
+                                text = "Search ${apps.size} apps...",
+                                color = Color.White.copy(alpha = 0.55f),
+                                fontSize = 15.sp
+                            )
+                        }
+                        BasicTextField(
+                            value = query,
+                            onValueChange = {
+                                query = it
+                                if (it.isNotEmpty()) selectedLetter = "All"
+                            },
+                            singleLine = true,
+                            cursorBrush = SolidColor(Color.White),
+                            textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             }
-            Text(
-                "Close",
-                color = Color.White,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
+
+            IconButton(
+                onClick = onOpenSettings,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Color.White.copy(alpha = 0.16f))
-                    .clickable { onClose() }
-                    .padding(horizontal = 14.dp, vertical = 11.dp)
-            )
-        }
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.14f))
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Settings,
+                    contentDescription = "Settings",
+                    tint = Color.White
+                )
+            }
 
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(4),
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            contentPadding = PaddingValues(bottom = 24.dp)
-        ) {
-            items(filtered, key = { it.packageName }) { app -> AppIconTile(app = app, showLabel = true) }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-fun AppIconTile(app: AppEntry, showLabel: Boolean) {
-    val context = LocalContext.current
-    var menuExpanded by remember { mutableStateOf(false) }
-
-    Box(contentAlignment = Alignment.Center) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.width(74.dp).combinedClickable(
-                onClick = {
-                    context.packageManager.getLaunchIntentForPackage(app.packageName)?.let(context::startActivity)
-                },
-                onLongClick = { menuExpanded = true }
-            )
-        ) {
-            Image(
-                bitmap = app.icon.asImageBitmap(),
-                contentDescription = app.label,
-                modifier = Modifier.size(56.dp).clip(RoundedCornerShape(17.dp))
-            )
-            if (showLabel) {
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    app.label,
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.14f))
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Close drawer",
+                    tint = Color.White
                 )
             }
         }
 
-        DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-            DropdownMenuItem(
-                text = { Text("App info") },
-                onClick = {
-                    menuExpanded = false
-                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                        data = Uri.parse("package:${app.packageName}")
-                    }
-                    context.startActivity(intent)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(bottom = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            letters.forEach { letter ->
+                val selected = selectedLetter == letter
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            if (selected) Color.White else Color.White.copy(alpha = 0.14f)
+                        )
+                        .clickable { selectedLetter = letter }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = letter,
+                        color = if (selected) Color.Black else Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
-            )
-            DropdownMenuItem(
-                text = { Text("Uninstall") },
-                onClick = {
-                    menuExpanded = false
-                    val intent = Intent(Intent.ACTION_DELETE).apply {
-                        data = Uri.parse("package:${app.packageName}")
-                    }
-                    context.startActivity(intent)
-                }
-            )
+            }
+        }
+
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(settings.gridColumns),
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(bottom = 24.dp)
+        ) {
+            items(filteredApps, key = { it.packageName }) { app ->
+                AppIconTile(
+                    app = app,
+                    settings = settings,
+                    showLabel = true,
+                    onClick = { onLaunch(app.packageName) },
+                    menuActions = listOf(
+                        "Add to Home" to { onAddToHome(app.packageName) },
+                        "Pin to Dock" to { onPinToDock(app.packageName) },
+                        "Add to Folder" to { onAddToFolder(app.packageName) },
+                        "App Info" to { openAppInfo(context, app.packageName) },
+                        "Uninstall" to { uninstallApp(context, app.packageName) }
+                    )
+                )
+            }
         }
     }
-}
-
-@Composable
-fun GlassSurface(
-    shape: RoundedCornerShape,
-    modifier: Modifier = Modifier,
-    content: @Composable () -> Unit
-) {
-    val fillBrush = Brush.verticalGradient(
-        colors = listOf(Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.12f))
-    )
-    Box(modifier = modifier.clip(shape).background(fillBrush).border(1.dp, Color.White.copy(alpha = 0.32f), shape)) {
-        content()
-    }
-}
-
-suspend fun loadInstalledApps(context: Context): List<AppEntry> = withContext(Dispatchers.IO) {
-    val pm = context.packageManager
-    val intent = Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_LAUNCHER) }
-    pm.queryIntentActivities(intent, 0)
-        .filter { it.activityInfo.packageName != context.packageName }
-        .map { info ->
-            AppEntry(
-                label = info.loadLabel(pm).toString(),
-                packageName = info.activityInfo.packageName,
-                icon = info.loadIcon(pm).toBitmap(128, 128)
-            )
-        }
-        .distinctBy { it.packageName }
-        .sortedBy { it.label.lowercase(Locale.getDefault()) }
 }
